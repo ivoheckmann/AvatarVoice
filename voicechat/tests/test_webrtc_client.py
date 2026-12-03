@@ -14,6 +14,9 @@ replied.
     # many back-to-back sessions: every one must get a reply (catches leaks that
     # only show up after N sessions, e.g. default-executor exhaustion at ~cpu+4)
     python -u voicechat/tests/test_webrtc_client.py --sessions 40
+
+    # push-to-talk: {type: "mode", value: "ptt"}, key held for the question
+    python -u voicechat/tests/test_webrtc_client.py --ptt
 """
 from __future__ import annotations
 
@@ -100,7 +103,17 @@ def speak(question: str) -> tuple[np.ndarray, float]:
     return np.concatenate([np.zeros(48000 * 4, np.float32), q48]), 4.0 + len(q48) / 48000
 
 
-async def session(url: str, mic: np.ndarray, seconds: float, rms_gate: float | None = None) -> dict:
+async def press_key(ch, track: PCMTrack, q_start: float, q_end: float):
+    """Hold the key for the question: down just before it, up as it ends."""
+    while track.t_start is None:
+        await asyncio.sleep(0.01)
+    for at, down in ((q_start - 0.05, True), (q_end, False)):
+        await asyncio.sleep(max(0.0, track.t_start + at - time.perf_counter()))
+        ch.send(json.dumps({"type": "ptt", "down": down}))
+
+
+async def session(url: str, mic: np.ndarray, seconds: float, rms_gate: float | None = None,
+                  ptt: tuple[float, float] | None = None) -> dict:
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     chat = []
     ch = pc.createDataChannel("chat", ordered=True)
@@ -111,7 +124,11 @@ async def session(url: str, mic: np.ndarray, seconds: float, rms_gate: float | N
         # Like the browser's gear panel, optionally send a VAD energy gate at session start.
         if rms_gate is not None:
             ch.send(json.dumps({"type": "config", "key": "rms", "value": rms_gate}))
-    pc.addTrack(PCMTrack(mic))
+        if ptt:
+            ch.send(json.dumps({"type": "mode", "value": "ptt"}))
+            tasks.append(asyncio.create_task(press_key(ch, mic_track, *ptt)))
+    mic_track = PCMTrack(mic)
+    pc.addTrack(mic_track)
     pc.addTrack(BlankVideoTrack())
     video, audio, stop, tasks = [], [], asyncio.Event(), []
 
@@ -196,12 +213,15 @@ async def main():
     ap.add_argument("--rms-gate", type=float, default=-1.0,
                     help="VAD energy gate to send at session start, like the browser's gear panel "
                          "(default: don't send; use the server default)")
+    ap.add_argument("--ptt", action="store_true",
+                    help="push-to-talk: switch the mode and hold the key for the question")
     args = ap.parse_args()
     mic, q_end = speak(args.question)
     gate = args.rms_gate if args.rms_gate >= 0 else None
+    ptt = (4.0, q_end) if args.ptt else None
 
     if args.sessions == 1:
-        s = await session(args.url, mic, args.seconds, gate)
+        s = await session(args.url, mic, args.seconds, gate, ptt)
         report(s, q_end)
         write_mp4(ROOT / "results" / "webrtc_client.mp4", s)
         sys.exit(0 if s["replies"] else 1)
@@ -209,7 +229,7 @@ async def main():
     seconds = min(args.seconds, q_end + 8.0)       # enough for the reply to start
     failed = []
     for n in range(1, args.sessions + 1):
-        s = await session(args.url, mic, seconds, gate)
+        s = await session(args.url, mic, seconds, gate, ptt)
         ok = bool(s["replies"]) and len(s["video"]) > 0
         if not ok:
             failed.append(n)
