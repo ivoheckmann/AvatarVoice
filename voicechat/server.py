@@ -325,6 +325,13 @@ class Session:
         # so VAD can't fire regardless of whatever the browser does with
         # track.enabled. Toggled via data channel.
         self.mic_muted: bool = False
+        # Push-to-talk ({type: "mode"} / {type: "ptt"} on the data channel).
+        self.mode: str = "open"               # "open": VAD decides; "ptt": the key does
+        self.ptt_down: bool = False
+        self.ptt_down_ts: float = 0.0
+        self.ptt_from: float | None = None    # start of the open mic window; None: closed
+        self.ptt_task: asyncio.Task | None = None   # max-turn timer, or the tail after release
+        self.turn_seq: int = 0                # bumped by a key press: older turns are dropped
         # Live-tunable lip-sync offset (seconds). Positive = delay audio
         # relative to video (mouth leads sound). Negative = inverse.
         # Exposed to the client via /config lipsync messages.
@@ -371,6 +378,8 @@ class Session:
     async def close(self):
         if self.reply_task and not self.reply_task.done():
             self.reply_task.cancel()
+        if self.ptt_task:
+            self.ptt_task.cancel()
         if self.worker:
             self.worker.end_session()
         for t in self._tasks:
@@ -413,7 +422,13 @@ async def consume_mic(track: MediaStreamTrack, session: Session):
             dur = samples.size / 16000.0
             # When muted, write zeros rather than dropping the frame — keeps
             # ring.write_ts advancing so VAD doesn't stall on the wait loop.
-            if session.mic_muted:
+            # Same in push-to-talk mode while the key's window is closed.
+            closed = session.mode == "ptt" and session.ptt_from is None
+            if closed and session.user_audio_ring.write_ts > ts:
+                # Frames that arrive in a burst are appended back to back and leave
+                # the ring ahead of the clock; the key's window is on the clock.
+                continue
+            if session.mic_muted or closed:
                 samples = np.zeros_like(samples)
             session.user_audio_ring.write(samples, start_ts=mic_start_ts(session.user_audio_ring, ts - dur))
 
@@ -661,6 +676,10 @@ async def handle_speech_start(session: Session, ts: float):
     if not session.barge_in_enabled:
         log.info(f"[{session.id}] SOS ignored: barge-in disabled")
         return
+    _cut_reply(session)
+
+
+def _cut_reply(session: Session):
     # Barge-in: the avatar stops talking at once and listens.
     #   (1) cancel the in-flight reply so no more LLM/TTS phrases arrive
     #   (2) drop TTS not yet scheduled and cut the audio + feature rings at the
@@ -685,18 +704,28 @@ def _reply_error(task: asyncio.Task) -> str | None:
     return e.code if isinstance(e, ReplyError) else "llm"
 
 
-async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_ts: float):
+async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_ts: float,
+                      seq: int | None = None):
+    """seq: session.turn_seq when the turn ended. A key press after that drops the turn."""
+    if seq is None:
+        seq = session.turn_seq
+    if seq != session.turn_seq:
+        return
     log.info(f"[{session.id}] turn complete: {end_ts - start_ts:.2f}s audio")
     session.turn.turn_started()
     # STT → reply_pipeline
+    error = None
     try:
         text = await STT.transcribe(audio)
     except Exception:
         log.exception("stt failed")
-        session.turn.turn_finished("stt")
+        text, error = "", "stt"
+    if seq != session.turn_seq:
+        log.info(f"[{session.id}] turn dropped: key pressed during STT")
+        session.turn.turn_finished()
         return
     if not text.strip():
-        session.turn.turn_finished("no_speech")
+        session.turn.turn_finished(error or "no_speech")
         return
     session.chat("you", text)
 
@@ -720,12 +749,91 @@ async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_
         lambda task: session.turn.turn_finished(_reply_error(task)))
 
 
+# ---------- Push-to-talk ----------
+PTT_PREROLL_S = 0.1     # the turn starts this long before the key message arrived
+PTT_TAIL_S = 0.25       # audio still accepted after the release
+PTT_MIN_HOLD_S = 0.3    # shorter presses are accidental taps
+PTT_MAX_TURN_S = 25.0   # the mic ring holds 30 s
+
+
+def set_mode(session: Session, value):
+    if value not in ("ptt", "open") or value == session.mode or session.ptt_down:
+        return
+    session.mode = value
+    log.info(f"[{session.id}] mode {value}")
+    if value == "ptt":
+        if session.vad:
+            session.vad.pause()
+        session.turn.speech_cancelled()
+    elif session.vad:
+        session.vad.resume(session.now())
+
+
+def ptt_press(session: Session):
+    if session.mode != "ptt" or session.ptt_down:
+        return
+    if session.ptt_task:
+        session.ptt_task.cancel()     # a turn still in its tail is dropped
+    now = session.now()
+    session.ptt_down = True
+    session.ptt_down_ts = now
+    session.ptt_from = max(0.0, now - PTT_PREROLL_S)
+    session.turn_seq += 1             # drops a turn that is still in STT
+    log.info(f"[{session.id}] ptt down @ {now:.2f}")
+    _cut_reply(session)
+    session.turn.speech_started()
+    session.ptt_task = asyncio.create_task(_ptt_timeout(session))
+
+
+def ptt_release(session: Session):
+    if not session.ptt_down:
+        return
+    session.ptt_down = False
+    if session.ptt_task:
+        session.ptt_task.cancel()
+    session.ptt_task = None
+    held = session.now() - session.ptt_down_ts
+    log.info(f"[{session.id}] ptt up after {held:.2f}s")
+    if held < PTT_MIN_HOLD_S:
+        session.ptt_from = None
+        session.turn.speech_cancelled()
+        return
+    session.ptt_task = asyncio.create_task(_ptt_finish(session))
+
+
+async def _ptt_timeout(session: Session):
+    await asyncio.sleep(PTT_MAX_TURN_S)
+    session.ptt_task = None           # so ptt_release doesn't cancel this task
+    ptt_release(session)
+
+
+async def _ptt_finish(session: Session):
+    await asyncio.sleep(PTT_TAIL_S)
+    # No await from here on: a key press can't slip in between.
+    ring = session.user_audio_ring
+    start_ts, end_ts = session.ptt_from, max(session.now(), ring.write_ts)   # a burst may run ahead
+    audio = ring.read_window(start_ts, end_ts)
+    session.ptt_from = None
+    session.ptt_task = None
+    asyncio.create_task(handle_turn(session, audio, start_ts, end_ts, session.turn_seq))
+
+
 def make_vad(session: Session) -> VADWorker:
+    # The mode is checked when the task runs: it may have been created just
+    # before the switch to push-to-talk.
+    async def on_sos(ts):
+        if session.mode == "open":
+            await handle_speech_start(session, ts)
+
+    async def on_done(audio, start_ts, end_ts):
+        if session.mode == "open":
+            await handle_turn(session, audio, start_ts, end_ts)
+
     return VADWorker(
         audio_ring=session.user_audio_ring,
         smart_turn_onnx_path=str(ROOT / "voicechat/models/smart-turn-v3.2-cpu.onnx"),
-        on_start_of_speech=lambda ts: handle_speech_start(session, ts),
-        on_turn_complete=lambda audio, start_ts, end_ts: handle_turn(session, audio, start_ts, end_ts),
+        on_start_of_speech=on_sos,
+        on_turn_complete=on_done,
         config=TurnDetectorConfig(),
         logger_tag=f"vad-{session.id}",
     )
@@ -920,6 +1028,13 @@ async def offer(request):
                 elif t == "mute-mic":
                     sess.mic_muted = bool(data.get("muted", False))
                     log.info(f"[{session_id}] mic {'muted' if sess.mic_muted else 'unmuted'}")
+                elif t == "mode":
+                    set_mode(sess, data.get("value"))
+                elif t == "ptt":
+                    if data.get("down") is True:
+                        ptt_press(sess)
+                    elif data.get("down") is False:
+                        ptt_release(sess)
                 elif t == "config":
                     key = data.get("key"); value = data.get("value")
                     if key == "lipsync":

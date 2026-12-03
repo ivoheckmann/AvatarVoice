@@ -101,6 +101,19 @@ class VADWorker:
 
         # Sliding read cursor through the audio ring
         self._read_ts: float = 0.0
+        # Push-to-talk mode: nothing is read, so neither event fires.
+        self.paused = False
+
+    def pause(self) -> None:
+        self.paused = True
+        self.state = _State()
+
+    def resume(self, ts: float) -> None:
+        """Continue at session time `ts`; the audio in between is not caught up."""
+        self._read_ts = ts
+        self.state = _State()
+        self._silero.reset_states()
+        self.paused = False
 
     async def run(self) -> None:
         log.info(f"[{self.tag}] VAD worker started (chunk={self.cfg.chunk_samples} samples)")
@@ -109,8 +122,9 @@ class VADWorker:
         chunk_s = self.cfg.chunk_samples / sr
         while True:
             # Wait until the ring has at least one chunk past our read cursor
-            while self.audio_ring.write_ts < self._read_ts + chunk_s:
+            if self.paused or self.audio_ring.write_ts < self._read_ts + chunk_s:
                 await asyncio.sleep(chunk_s / 2)
+                continue
             # Read exactly one chunk
             chunk = self.audio_ring.read_window(self._read_ts, self._read_ts + chunk_s)
             if chunk.size < self.cfg.chunk_samples:

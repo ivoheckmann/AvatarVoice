@@ -40,6 +40,11 @@ class TurnState:
         self._listening = True
         self.update()
 
+    def speech_cancelled(self) -> None:
+        """The user's turn ended without anything to process (short tap, switch to push-to-talk)."""
+        self._listening = False
+        self.update()
+
     def turn_started(self) -> None:
         """End of the user's turn; STT and the reply follow."""
         self._listening = False

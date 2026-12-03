@@ -57,7 +57,8 @@ class _TimeSeries:
             if start_ts is not None:
                 idx = int(round(start_ts * self._rate))
                 if idx > self._end:
-                    if self._begin == self._end:          # empty: no need to store the gap
+                    # empty, or the gap outlasts the capacity: no need to store the gap
+                    if self._begin == self._end or (self._keep and idx - self._end >= self._keep):
                         self._begin = self._end = self._off = idx
                     else:                                 # gap: silence
                         self._append(np.zeros((idx - self._end,) + self._item_shape, self._dtype))
