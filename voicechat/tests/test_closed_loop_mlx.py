@@ -122,7 +122,7 @@ async def main():
         marks["stt_done"] = session.now()
         marks["transcript"] = text
 
-        def on_phrase(p):
+        def on_phrase(p, target_ts):
             marks.setdefault("first_phrase", session.now())
         await reply_pipeline(text, S.LLM, S.TTS, None,
                              feat_ring=session.avatar_audio_feat_ring,
