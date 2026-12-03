@@ -71,7 +71,7 @@ async def speak_phrase(
     Returns the future of AvatarWorker.submit_tts (resolves to the time the phrase
     is scheduled to play at), or None if there is nothing to speak."""
     if not _SPEAKABLE.search(phrase):
-        log.info(f"skipping non-speakable phrase: {phrase!r}")
+        log.info(f"skipping non-speakable phrase: chars={len(phrase)}")
         return
     # Strip emojis before TTS. Phonon ignores them silently; other backends
     # (e.g. some NeMo / piper configurations) vocalize them as the emoji
@@ -89,7 +89,7 @@ async def speak_phrase(
     audio_16k = resample_24k_to_16k(audio_24k)
     if worker is not None:
         fut = worker.submit_tts(phrase, audio_16k)
-        log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  (submitted to worker)")
+        log.info(f"phrase chars={len(phrase)} audio={audio_16k.size/16000:.2f}s  (submitted to worker)")
         return fut
 
     # --- Legacy fallback (wav2vec on this thread) — not used in voice-chat demo ---
@@ -106,7 +106,7 @@ async def speak_phrase(
     target_ts = max(feat_ring.write_ts, pcm_ring.write_ts, now_fn())
     feat_ring.write(feats_np, start_ts=target_ts)
     pcm_ring.write(audio_16k, start_ts=target_ts)
-    log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  "
+    log.info(f"phrase chars={len(phrase)} audio={audio_16k.size/16000:.2f}s  "
              f"wav2vec={t_wav2vec:.0f}ms  scheduled@{target_ts:.2f}")
     fut = concurrent.futures.Future()
     fut.set_result(target_ts)
@@ -137,7 +137,7 @@ async def reply_pipeline(
     fails. Phrases submitted before the failure are still scheduled, and every
     on_phrase has fired by the time this returns or raises.
     """
-    log.info(f"reply_pipeline: user={user_text!r}")
+    log.info(f"reply_pipeline: user chars={len(user_text)}")
     batcher = VLLMClient.phrase_batcher()
     loop = asyncio.get_running_loop()
     t0 = time.perf_counter()

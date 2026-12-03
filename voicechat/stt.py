@@ -100,7 +100,7 @@ class WhisperSTT:
         )
         text = "".join(s.text for s in segs).strip()
         dt = (time.perf_counter() - t0) * 1000
-        log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  text={text!r}")
+        log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  chars={len(text)}")
         return text
 
     async def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
@@ -143,7 +143,7 @@ class ParakeetSTT:
         # ignored (the TDT v2 model is English-only; v3 is multilingual).
         text = self._model.recognize(audio, sample_rate=16000).strip()
         dt = (time.perf_counter() - t0) * 1000
-        log.info(f"stt: {audio.shape[0] / 16000:.2f}s audio -> {dt:.1f}ms  text={text!r}")
+        log.info(f"stt: {audio.shape[0] / 16000:.2f}s audio -> {dt:.1f}ms  chars={len(text)}")
         return text
 
     async def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
@@ -206,7 +206,7 @@ class ParakeetMLXSTT:
         results = self._model.generate(mel)
         text = results[0].text.strip() if results else ""
         dt = (time.perf_counter() - t0) * 1000
-        log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  text={text!r}")
+        log.info(f"stt: {audio.shape[0]/16000:.2f}s audio -> {dt:.1f}ms  chars={len(text)}")
         return text
 
     async def transcribe(self, audio: np.ndarray, language: str = "en") -> str:
