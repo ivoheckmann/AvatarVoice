@@ -17,6 +17,7 @@ Then open http://<host>:8082 in a browser.
 from __future__ import annotations
 
 import os, sys, asyncio, time, logging, argparse, threading, queue, ctypes, json
+import itertools
 from pathlib import Path
 from fractions import Fraction
 
@@ -320,6 +321,9 @@ class Session:
         self.worker: AvatarWorker | None = None
         self.vad: VADWorker | None = None
         self.chat_ch = None   # RTCDataChannel; set from pc.on("datachannel")
+        self.pc: RTCPeerConnection | None = None
+        self.audio_track: AvatarAudioTrack | None = None
+        self.closed: bool = False
         self.barge_in_enabled: bool = True   # client can toggle via data channel
         # When muted the server drops mic audio before it reaches the ring,
         # so VAD can't fire regardless of whatever the browser does with
@@ -376,6 +380,13 @@ class Session:
         self._tasks.append(task)
 
     async def close(self):
+        if self.closed:   # takeover and the pc's state handler both end a session
+            return
+        self.closed = True
+        # aiortc stops the track only if its sender got started (after DTLS);
+        # otherwise the pacer thread would run on.
+        if self.audio_track:
+            self.audio_track.stop()
         if self.reply_task and not self.reply_task.done():
             self.reply_task.cancel()
         if self.ptt_task:
@@ -720,6 +731,8 @@ async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_
     except Exception:
         log.exception("stt failed")
         text, error = "", "stt"
+    if session.closed:   # the worker and the LLM belong to the next session by now
+        return
     if seq != session.turn_seq:
         log.info(f"[{session.id}] turn dropped: key pressed during STT")
         session.turn.turn_finished()
@@ -842,6 +855,22 @@ def make_vad(session: Session) -> VADWorker:
 # ---------- aiohttp ----------
 PCS: set[RTCPeerConnection] = set()
 SESSIONS: dict[str, Session] = {}
+_session_ids = itertools.count(1)
+OFFER_LOCK = asyncio.Lock()   # one /offer at a time: a new one takes over the session
+BYE_GRACE_S = 0.1             # lets {type: "bye"} leave before the connection closes
+WORKER_IDLE_TIMEOUT_S = 5.0
+
+
+async def drop_session(sess: Session, bye_reason: str | None = None):
+    """End a session for good. Safe to call twice (takeover, then the pc's state handler)."""
+    if bye_reason and sess.chat_ch is not None and not sess.closed:
+        sess.send({"type": "bye", "reason": bye_reason})
+        await asyncio.sleep(BYE_GRACE_S)
+    await sess.close()
+    SESSIONS.pop(sess.id, None)
+    PCS.discard(sess.pc)
+    try: await sess.pc.close()
+    except: pass
 
 
 async def index(request):
@@ -890,6 +919,8 @@ AVATAR_CATALOG = [
 ]
 # Currently selected (updated by /set-avatar).
 CURRENT_AVATAR = {"id": "rumi", "file": "rumi.jpg", "name": "Rumi", "gender": "female"}
+# AF_AVATAR=<id> selects the avatar at startup and turns /set-avatar into a no-op.
+AVATAR_LOCKED = False
 # id → preprocessed [1,3,512,512] tensor, built once at startup so /set-avatar
 # is a hashmap lookup instead of a 2-second face-detect+crop.
 AVATAR_TENSORS: dict[str, torch.Tensor] = {}
@@ -938,13 +969,39 @@ async def set_avatar(request):
     Body: {"id": "...", "name": "..."}.
     Takes effect on the NEXT session. If a session is active it is not
     interrupted here — the client ends and restarts the session itself."""
-    global CURRENT_AVATAR
     data = await request.json()
     avatar_id = data.get("id")
     entry = next((a for a in AVATAR_CATALOG if a["id"] == avatar_id), None)
     if entry is None:
         return web.json_response({"error": f"unknown avatar id {avatar_id!r}"}, status=400)
+    if AVATAR_LOCKED:
+        return web.json_response({"ok": True, "current": CURRENT_AVATAR})
     display_name = (data.get("name") or entry["name"]).strip() or entry["name"]
+    _apply_avatar(entry, display_name)
+    return web.json_response({"ok": True, "current": CURRENT_AVATAR})
+
+
+def _locked_avatar() -> dict | None:
+    """The catalog entry named by AF_AVATAR (None: not set)."""
+    avatar_id = os.environ.get("AF_AVATAR")
+    if not avatar_id:
+        return None
+    entry = next((a for a in AVATAR_CATALOG if a["id"] == avatar_id), None)
+    if entry is None:
+        raise SystemExit(f"AF_AVATAR={avatar_id!r} is not in the avatar catalog "
+                         f"({', '.join(a['id'] for a in AVATAR_CATALOG)})")
+    return entry
+
+
+def _lock_avatar(entry: dict):
+    global AVATAR_LOCKED
+    # An explicitly configured voice wins over the avatar's default one.
+    _apply_avatar(entry, entry["name"], set_voice=not os.environ.get("AF_TTS_VOICE"))
+    AVATAR_LOCKED = True
+
+
+def _apply_avatar(entry: dict, display_name: str, set_voice: bool = True):
+    global CURRENT_AVATAR
     # Fast path: hit the preloaded cache. Falls back to on-demand preprocess
     # (slow) only if the cache entry is missing for some reason.
     new_tensor = AVATAR_TENSORS.get(entry["id"])
@@ -969,18 +1026,39 @@ async def set_avatar(request):
                         f"assistant. Reply briefly and conversationally.")
     LLM.reset()   # fresh conversation with the new persona
     # Match TTS voice to gender so the avatar sounds plausible.
-    if TTS is not None:
+    if TTS is not None and set_voice:
         voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
                  else PhononTTS.DEFAULT_VOICE_FEMALE)
         TTS.set_voice(voice)
     CURRENT_AVATAR = {"id": entry["id"], "file": entry["file"],
                       "name": display_name, "gender": gender}
     log.info(f"switched to avatar id={entry['id']} name={display_name!r} gender={gender}")
-    return web.json_response({"ok": True, "current": CURRENT_AVATAR})
+
+
+async def client_config(request):
+    """Connection settings for the app. On the LAN host candidates are enough."""
+    return web.json_response({"iceServers": [], "relayOnly": False,
+                              "maxTurnSeconds": int(PTT_MAX_TURN_S)})
 
 
 async def offer(request):
     init_singletons()
+
+    params = await request.json()
+    offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
+    async with OFFER_LOCK:
+        return await _start_session(offer_desc)
+
+
+async def _start_session(offer_desc: RTCSessionDescription):
+    # There is one avatar worker, so one session: a new offer takes over. The
+    # old session must be gone before the worker gets the new one's rings.
+    for old in list(SESSIONS.values()):
+        log.info(f"[{old.id}] replaced by a new offer")
+        await drop_session(old, bye_reason="replaced")
+    loop = asyncio.get_running_loop()
+    if not await loop.run_in_executor(None, AVATAR_WORKER.wait_idle, WORKER_IDLE_TIMEOUT_S):
+        log.warning("avatar worker still busy with the previous session")
 
     # Belt-and-suspenders: also clear LLM history here. If the previous
     # session didn't close cleanly (crash, abandoned tab, etc.) sess.close()
@@ -988,15 +1066,13 @@ async def offer(request):
     if LLM is not None:
         LLM.reset()
 
-    params = await request.json()
-    offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
-
     # Empty ice servers list = skip STUN. For local/LAN delivery the host
     # candidates alone are enough and we don't pay ~1 s waiting for STUN.
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     PCS.add(pc)
-    session_id = f"s{len(SESSIONS)+1}"
+    session_id = f"s{next(_session_ids)}"
     sess = Session(session_id)
+    sess.pc = pc
     SESSIONS[session_id] = sess
     log.info(f"[{session_id}] new peer connection")
 
@@ -1059,15 +1135,10 @@ async def offer(request):
     async def on_state():
         log.info(f"[{session_id}] pc state: {pc.connectionState}")
         if pc.connectionState in ("failed", "closed", "disconnected"):
-            await sess.close()
-            SESSIONS.pop(session_id, None)
-            PCS.discard(pc)
-            try: await pc.close()
-            except: pass
+            await drop_session(sess)
 
     # Hand this session's rings to the persistent avatar worker
     sess.worker = AVATAR_WORKER   # reference so sess.close() can call end_session()
-    loop = asyncio.get_running_loop()
     def _on_reanchor():   # called on the avatar worker's thread
         loop.call_soon_threadsafe(sess.send, {"type": "log", "text": "reanchor"})
     AVATAR_WORKER.start_session(
@@ -1087,11 +1158,16 @@ async def offer(request):
 
     # Mount outbound tracks
     pc.addTrack(AvatarVideoTrack(sess))
-    pc.addTrack(AvatarAudioTrack(sess))
+    sess.audio_track = AvatarAudioTrack(sess)
+    pc.addTrack(sess.audio_track)
 
-    await pc.setRemoteDescription(offer_desc)
-    answer = await pc.createAnswer()
-    await pc.setLocalDescription(answer)
+    try:
+        await pc.setRemoteDescription(offer_desc)
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+    except Exception:
+        await drop_session(sess)   # e.g. an unusable SDP: leave no half session behind
+        raise
     # Prune the candidate pool before replying. Removes IPv6 link-local
     # (fe80:/fd*:), Docker bridge (172.17.*, 172.18.*), Tailscale (100.64/10),
     # and the loopback-stun placeholder. Dramatically cuts the connectivity-
@@ -1147,13 +1223,18 @@ def main():
     else:
         single_gpu = not args.dual_gpu
 
+    locked = _locked_avatar()   # fails on an unknown id before the models load
+
     # Eager singleton load so first browser doesn't eat warmup
     init_singletons(single_gpu=single_gpu)
+    if locked is not None:
+        _lock_avatar(locked)
 
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/avatar-ref.jpg", avatar_ref)
     app.router.add_get("/avatars", list_avatars)
+    app.router.add_get("/client-config", client_config)
     app.router.add_get("/memory", memory_stats)
     app.router.add_get("/thumb/{id}", thumb)
     app.router.add_post("/set-avatar", set_avatar)

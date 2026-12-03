@@ -103,6 +103,9 @@ class AvatarWorker(threading.Thread):
         # Serializes start_session / end_session / worker-consume so a
         # start_session arriving during cleanup can't be clobbered.
         self._state_lock = threading.Lock()
+        # Cleared by the MLX worker while its session loop runs (see wait_idle).
+        self._idle = threading.Event()
+        self._idle.set()
         # Barge-in: barge_in() bumps the epoch under _sched_lock; a phrase whose
         # wav2vec started in an older epoch is dropped instead of scheduled.
         self._sched_lock = threading.Lock()
@@ -244,6 +247,13 @@ class AvatarWorker(threading.Thread):
                     while True: self.out_q.get_nowait()
                 except queue.Empty:
                     pass
+
+    def wait_idle(self, timeout: float) -> bool:
+        """Block until the session loop has ended (after end_session). A
+        start_session that comes earlier would be picked up by the old loop,
+        which keeps running on the old session's clock. MLX worker only; the
+        CUDA worker always reports idle."""
+        return self._idle.wait(timeout)
 
     def shutdown(self):
         self._shutdown.set()

@@ -17,6 +17,10 @@ replied.
 
     # push-to-talk: {type: "mode", value: "ptt"}, key held for the question
     python -u voicechat/tests/test_webrtc_client.py --ptt
+
+    # takeover: a second session starts while the first is running; the first
+    # must get {type: "bye", reason: "replaced"}, the second video and a reply
+    python -u voicechat/tests/test_webrtc_client.py --takeover
 """
 from __future__ import annotations
 
@@ -215,10 +219,27 @@ async def main():
                          "(default: don't send; use the server default)")
     ap.add_argument("--ptt", action="store_true",
                     help="push-to-talk: switch the mode and hold the key for the question")
+    ap.add_argument("--takeover", action="store_true",
+                    help="start a second session while the first is running")
     args = ap.parse_args()
     mic, q_end = speak(args.question)
     gate = args.rms_gate if args.rms_gate >= 0 else None
     ptt = (4.0, q_end) if args.ptt else None
+
+    if args.takeover:
+        first = asyncio.create_task(session(args.url, mic, args.seconds, gate, ptt))
+        await asyncio.sleep(q_end + 1.0)               # the first is thinking or speaking
+        s2 = await session(args.url, mic, args.seconds, gate, ptt)
+        s1 = await first
+        bye = any('"type": "bye"' in m and '"replaced"' in m for _, m in s1["chat"])
+        print("--- first session"); report(s1, q_end)
+        print("--- second session"); report(s2, q_end)
+        # A worker still on the first session's clock schedules the reply seconds late.
+        delay = json.loads(s2["replies"][0]).get("delayMs") if s2["replies"] else None
+        ok = bye and delay is not None and delay < 2000 and len(s2["video"]) > 0
+        print(f"\ntakeover {'ok' if ok else 'FAIL'}: first got bye: {bye}; second: "
+              f"{len(s2['replies'])} reply phrases, first delayMs {delay}, {len(s2['video'])} video frames")
+        sys.exit(0 if ok else 1)
 
     if args.sessions == 1:
         s = await session(args.url, mic, args.seconds, gate, ptt)

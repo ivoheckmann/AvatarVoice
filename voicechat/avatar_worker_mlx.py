@@ -61,6 +61,7 @@ class MLXAvatarWorker(AvatarWorker):
                     break
                 with self._state_lock:
                     self._session_ready.clear()
+                    self._idle.clear()
                 log.info("avatar worker (mlx): new session attached, running loop")
                 try:
                     self._run_loop()
@@ -78,9 +79,11 @@ class MLXAvatarWorker(AvatarWorker):
                         try: self.out_q.put_nowait(None)
                         except queue.Full: pass
                     torch.mps.empty_cache()
+                    self._idle.set()   # last: out_q above is still the old session's
                 log.info("avatar worker (mlx): session ended, back to idle")
         except Exception:
             log.exception("avatar worker (mlx): fatal crash")
+            self._idle.set()          # nothing left to wait for
             self._warmup_done.set()   # don't leave init_singletons blocked forever
 
     def _warmup(self):
