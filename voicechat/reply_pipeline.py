@@ -7,6 +7,7 @@ the cancellation propagates through the generators cleanly.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import os as _os
 import sys as _sys
@@ -40,6 +41,21 @@ _EMOJI = _re.compile(
 def _strip_emoji(text: str) -> str:
     return _EMOJI.sub("", text)
 
+
+# How long the LLM may take to produce its first text. Its HTTP read timeout only
+# covers a single read, so a provider that keeps the line open with blank lines
+# would never trip it.
+LLM_FIRST_TEXT_TIMEOUT_S = 20.0
+
+
+class ReplyError(Exception):
+    """A reply step failed. `code` is the data-channel error code: "llm" or "tts"
+    (feature extraction in the avatar worker counts as "tts")."""
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 async def speak_phrase(
     phrase: str,
     tts: PhononTTS,
@@ -49,8 +65,11 @@ async def speak_phrase(
     now_fn: Callable[[], float],
     device: str = "cuda",
     worker=None,   # AvatarWorker: if set, delegate wav2vec to worker thread
-) -> None:
-    """Synthesize `phrase` → resample 24k→16k → submit to avatar worker for wav2vec + ring writes."""
+) -> concurrent.futures.Future | None:
+    """Synthesize `phrase` → resample 24k→16k → submit to avatar worker for wav2vec + ring writes.
+
+    Returns the future of AvatarWorker.submit_tts (resolves to the time the phrase
+    is scheduled to play at), or None if there is nothing to speak."""
     if not _SPEAKABLE.search(phrase):
         log.info(f"skipping non-speakable phrase: {phrase!r}")
         return
@@ -59,16 +78,19 @@ async def speak_phrase(
     # name. Belt-and-suspenders defensive hygiene.
     phrase_tts = _strip_emoji(phrase).strip() or phrase
     chunks = []
-    async for c in tts.stream(phrase_tts):
-        chunks.append(c)
+    try:
+        async for c in tts.stream(phrase_tts):
+            chunks.append(c)
+    except Exception as e:
+        raise ReplyError("tts") from e
     if not chunks:
         return
     audio_24k = np.concatenate(chunks)
     audio_16k = resample_24k_to_16k(audio_24k)
     if worker is not None:
-        worker.submit_tts(phrase, audio_16k)
+        fut = worker.submit_tts(phrase, audio_16k)
         log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  (submitted to worker)")
-        return
+        return fut
 
     # --- Legacy fallback (wav2vec on this thread) — not used in voice-chat demo ---
     n_video_frames = audio_16k.size * 25 // 16000
@@ -86,6 +108,9 @@ async def speak_phrase(
     pcm_ring.write(audio_16k, start_ts=target_ts)
     log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  "
              f"wav2vec={t_wav2vec:.0f}ms  scheduled@{target_ts:.2f}")
+    fut = concurrent.futures.Future()
+    fut.set_result(target_ts)
+    return fut
 
 
 async def reply_pipeline(
@@ -98,37 +123,88 @@ async def reply_pipeline(
     now_fn: Callable[[], float],
     device: str = "cuda",
     worker=None,
-    on_phrase: Callable[[str], None] | None = None,
+    on_phrase: Callable[[str, float], None] | None = None,
+    first_text_timeout: float = LLM_FIRST_TEXT_TIMEOUT_S,
 ) -> None:
     """LLM → TTS → submit audio to avatar worker (wav2vec runs there).
 
-    `on_phrase` fires after each phrase is successfully queued for audio,
-    so callers (e.g. the chat UI) stay in sync with what the avatar will
-    actually say — even if a barge-in cancels mid-reply.
+    `on_phrase(phrase, target_ts)` fires on the event loop once the worker has
+    scheduled a phrase to play at session time `target_ts`, so callers (e.g. the
+    chat UI) stay in sync with what the avatar will actually say — phrases dropped
+    by a barge-in are not reported.
+
+    Raises ReplyError if the LLM, the TTS or the worker's feature extraction
+    fails. Phrases submitted before the failure are still scheduled, and every
+    on_phrase has fired by the time this returns or raises.
     """
     log.info(f"reply_pipeline: user={user_text!r}")
     batcher = VLLMClient.phrase_batcher()
+    loop = asyncio.get_running_loop()
     t0 = time.perf_counter()
     first_phrase_t = None
     n_phrases = 0
+    n_open = 0                        # phrases submitted to the worker, not yet settled
+    all_settled = asyncio.Event()
+    all_settled.set()
+    worker_errors: list[Exception] = []
+
+    def _settled(phrase: str, fut: concurrent.futures.Future) -> None:
+        nonlocal n_open
+        try:
+            target_ts = fut.result()
+        except Exception as e:
+            worker_errors.append(e)
+        else:
+            if target_ts is not None and on_phrase is not None:
+                try: on_phrase(phrase, target_ts)
+                except Exception:
+                    log.exception("on_phrase callback failed")
+        n_open -= 1
+        if n_open == 0:
+            all_settled.set()
 
     async def _handle(phrase: str) -> None:
-        nonlocal first_phrase_t, n_phrases
+        nonlocal first_phrase_t, n_phrases, n_open
+        if worker_errors:
+            raise ReplyError("tts") from worker_errors[0]
         if first_phrase_t is None:
             first_phrase_t = time.perf_counter() - t0
         n_phrases += 1
-        await speak_phrase(phrase, tts, af_model, feat_ring, pcm_ring, now_fn, device, worker=worker)
-        if on_phrase is not None and _SPEAKABLE.search(phrase):
-            try: on_phrase(phrase)
-            except Exception:
-                log.exception("on_phrase callback failed")
+        fut = await speak_phrase(phrase, tts, af_model, feat_ring, pcm_ring, now_fn, device, worker=worker)
+        if fut is None:
+            return
+        n_open += 1
+        all_settled.clear()
+        # The worker resolves the future on its own thread. Hop to the loop instead
+        # of awaiting it: a cancelled reply must not cancel the worker's future.
+        fut.add_done_callback(lambda f: loop.call_soon_threadsafe(_settled, phrase, f))
 
     try:
-        async for frag in llm.stream(user_text):
-            for phrase in batcher(frag):
+        stream = llm.stream(user_text).__aiter__()
+        got_text = False
+        try:
+            while True:
+                try:
+                    frag = await asyncio.wait_for(anext(stream), None if got_text else first_text_timeout)
+                except StopAsyncIteration:
+                    break
+                except Exception as e:
+                    raise ReplyError("llm") from e
+                got_text = True
+                for phrase in batcher(frag):
+                    await _handle(phrase)
+            if not got_text:
+                raise ReplyError("llm")
+            for phrase in batcher.flush():
                 await _handle(phrase)
-        for phrase in batcher.flush():
-            await _handle(phrase)
+        except Exception:
+            await all_settled.wait()
+            raise
+        finally:
+            await stream.aclose()
+        await all_settled.wait()
+        if worker_errors:
+            raise ReplyError("tts") from worker_errors[0]
         dt = time.perf_counter() - t0
         log.info(f"reply_pipeline done: {n_phrases} phrases in {dt*1000:.0f}ms  "
                  f"first-phrase-ready {first_phrase_t*1000 if first_phrase_t else -1:.0f}ms")

@@ -57,7 +57,8 @@ from voicechat.vad import VADWorker, TurnDetectorConfig
 from voicechat.stt import WhisperSTT, ParakeetSTT
 from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, resample_24k_to_48k
-from voicechat.reply_pipeline import reply_pipeline
+from voicechat.reply_pipeline import reply_pipeline, ReplyError
+from voicechat.turn_state import TurnState
 from voicechat.avatar_worker import AvatarWorker
 
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
@@ -333,18 +334,33 @@ class Session:
         # at this cursor so audio and video stay lip-synced even when the
         # worker falls behind wall-clock.
         self.video_playhead: float = 0.0
+        # Avatar state + errors for the data channel ({type: "state" | "error"}).
+        self.turn = TurnState(self.send, self.playback_cursor,
+                              lambda: self.avatar_audio_pcm_ring.write_ts)
 
-    def chat(self, who: str, text: str):
-        """Push a chat message to the browser if the data channel is open."""
+    def send(self, msg: dict):
+        """Push a JSON message to the client if the data channel is open.
+        Event loop only; from another thread go through call_soon_threadsafe."""
         ch = self.chat_ch
         if ch is None:
             return
         try:
             if getattr(ch, "readyState", "open") != "open":
                 return
-            ch.send(json.dumps({"who": who, "text": text}))
+            ch.send(json.dumps(msg))
         except Exception as e:
             log.warning(f"[{self.id}] chat send failed: {e}")
+
+    def chat(self, who: str, text: str, delay_ms: float | None = None):
+        """Push a chat message. delay_ms: how long until the text is heard."""
+        msg = {"who": who, "text": text}
+        if delay_ms is not None:
+            msg["delayMs"] = max(0, round(delay_ms))
+        self.send(msg)
+
+    def playback_cursor(self) -> float:
+        """Session time of the audio being played now (see AvatarAudioTrack)."""
+        return self.now() - (_playback_delay(self.worker) + self.lipsync_offset_s)
 
     def now(self) -> float:
         return time.monotonic() - self.t0
@@ -628,53 +644,88 @@ class AvatarAudioTrack(MediaStreamTrack):
 
 
 # ---------- VAD event wiring ----------
+STATE_POLL_S = 0.05
+
+
+async def state_monitor(session: Session):
+    """Notices the state changes that happen at the playback cursor: the first
+    reply audio is reached (speaking), the reply has played out (idle)."""
+    while True:
+        await asyncio.sleep(STATE_POLL_S)
+        session.turn.update()
+
+
+async def handle_speech_start(session: Session, ts: float):
+    log.info(f"[{session.id}] start-of-speech @ {ts:.2f}")
+    session.turn.speech_started()
+    if not session.barge_in_enabled:
+        log.info(f"[{session.id}] SOS ignored: barge-in disabled")
+        return
+    # Barge-in: the avatar stops talking at once and listens.
+    #   (1) cancel the in-flight reply so no more LLM/TTS phrases arrive
+    #   (2) drop TTS not yet scheduled and cut the audio + feature rings at the
+    #       audio playback cursor (same position AvatarAudioTrack reads). LLM +
+    #       TTS run faster than realtime, so most of a reply is usually already
+    #       in the rings; letting it play out meant barge-in did nothing.
+    barged = session.reply_task and not session.reply_task.done()
+    if barged:
+        log.info(f"[{session.id}] barge-in: cancelling reply_task")
+        session.reply_task.cancel()
+    if AVATAR_WORKER is not None:
+        cursor = session.now() - (_playback_delay(AVATAR_WORKER) + session.lipsync_offset_s)
+        AVATAR_WORKER.barge_in(max(0.0, cursor))
+
+
+def _reply_error(task: asyncio.Task) -> str | None:
+    """Data-channel error code for a finished reply task (None: fine or cancelled)."""
+    if task.cancelled() or task.exception() is None:
+        return None
+    e = task.exception()
+    log.error("reply failed", exc_info=e)
+    return e.code if isinstance(e, ReplyError) else "llm"
+
+
+async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_ts: float):
+    log.info(f"[{session.id}] turn complete: {end_ts - start_ts:.2f}s audio")
+    session.turn.turn_started()
+    # STT → reply_pipeline
+    try:
+        text = await STT.transcribe(audio)
+    except Exception:
+        log.exception("stt failed")
+        session.turn.turn_finished("stt")
+        return
+    if not text.strip():
+        session.turn.turn_finished("no_speech")
+        return
+    session.chat("you", text)
+
+    # Avatar text goes out per phrase once it is scheduled for playback, with the
+    # time until it is heard; keeps the transcript in sync even if barge-in
+    # cancels mid-reply.
+    def on_phrase(phrase: str, target_ts: float):
+        session.chat("avatar", phrase, (target_ts - session.playback_cursor()) * 1000)
+        session.turn.phrase_scheduled(target_ts)
+
+    session.reply_task = asyncio.create_task(reply_pipeline(
+        text, LLM, TTS, AGENT.G,
+        feat_ring=session.avatar_audio_feat_ring,
+        pcm_ring=session.avatar_audio_pcm_ring,
+        now_fn=session.now,
+        worker=AVATAR_WORKER,
+        on_phrase=on_phrase,
+    ))
+    # A done-callback also runs when the task is cancelled before its first step.
+    session.reply_task.add_done_callback(
+        lambda task: session.turn.turn_finished(_reply_error(task)))
+
+
 def make_vad(session: Session) -> VADWorker:
-    async def on_sos(ts):
-        log.info(f"[{session.id}] start-of-speech @ {ts:.2f}")
-        if not session.barge_in_enabled:
-            log.info(f"[{session.id}] SOS ignored: barge-in disabled")
-            return
-        # Barge-in: the avatar stops talking at once and listens.
-        #   (1) cancel the in-flight reply so no more LLM/TTS phrases arrive
-        #   (2) drop TTS not yet scheduled and cut the audio + feature rings at the
-        #       audio playback cursor (same position AvatarAudioTrack reads). LLM +
-        #       TTS run faster than realtime, so most of a reply is usually already
-        #       in the rings; letting it play out meant barge-in did nothing.
-        barged = session.reply_task and not session.reply_task.done()
-        if barged:
-            log.info(f"[{session.id}] barge-in: cancelling reply_task")
-            session.reply_task.cancel()
-        if AVATAR_WORKER is not None:
-            cursor = session.now() - (_playback_delay(AVATAR_WORKER) + session.lipsync_offset_s)
-            AVATAR_WORKER.barge_in(max(0.0, cursor))
-
-    async def on_done(audio: np.ndarray, start_ts: float, end_ts: float):
-        log.info(f"[{session.id}] turn complete: {end_ts - start_ts:.2f}s audio")
-        # STT → reply_pipeline
-        try:
-            text = await STT.transcribe(audio)
-        except Exception:
-            log.exception("stt failed")
-            return
-        if not text.strip():
-            return
-        session.chat("you", text)
-        # Stream avatar text per-phrase as it's queued for speech; keeps the
-        # transcript in sync even if barge-in cancels mid-reply.
-        session.reply_task = asyncio.create_task(reply_pipeline(
-            text, LLM, TTS, AGENT.G,
-            feat_ring=session.avatar_audio_feat_ring,
-            pcm_ring=session.avatar_audio_pcm_ring,
-            now_fn=session.now,
-            worker=AVATAR_WORKER,
-            on_phrase=lambda phrase: session.chat("avatar", phrase),
-        ))
-
     return VADWorker(
         audio_ring=session.user_audio_ring,
         smart_turn_onnx_path=str(ROOT / "voicechat/models/smart-turn-v3.2-cpu.onnx"),
-        on_start_of_speech=on_sos,
-        on_turn_complete=on_done,
+        on_start_of_speech=lambda ts: handle_speech_start(session, ts),
+        on_turn_complete=lambda audio, start_ts, end_ts: handle_turn(session, audio, start_ts, end_ts),
         config=TurnDetectorConfig(),
         logger_tag=f"vad-{session.id}",
     )
@@ -855,6 +906,7 @@ async def offer(request):
         log.info(f"[{session_id}] data channel: {channel.label}")
         if channel.label == "chat":
             sess.chat_ch = channel
+            sess.turn.open()
             @channel.on("message")
             def on_chat_msg(msg):
                 try:
@@ -900,9 +952,9 @@ async def offer(request):
 
     # Hand this session's rings to the persistent avatar worker
     sess.worker = AVATAR_WORKER   # reference so sess.close() can call end_session()
-    def _on_reanchor():
-        try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
-        except Exception: pass
+    loop = asyncio.get_running_loop()
+    def _on_reanchor():   # called on the avatar worker's thread
+        loop.call_soon_threadsafe(sess.send, {"type": "log", "text": "reanchor"})
     AVATAR_WORKER.start_session(
         uv_ring=sess.user_video_ring,
         af_ring=sess.avatar_audio_feat_ring,
@@ -916,6 +968,7 @@ async def offer(request):
     # Start VAD/turn detect
     sess.vad = make_vad(sess)
     sess.add_task(asyncio.create_task(sess.vad.run()))
+    sess.add_task(asyncio.create_task(state_monitor(sess)))
 
     # Mount outbound tracks
     pc.addTrack(AvatarVideoTrack(sess))

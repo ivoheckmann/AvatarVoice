@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from voicechat.avatar_worker import AvatarWorker, _shaped_pink_noise
+from voicechat.avatar_worker import AvatarWorker, _settle, _shaped_pink_noise
 
 _MLX_PORT = Path(__file__).resolve().parent.parent / "mlx_port"
 if str(_MLX_PORT) not in sys.path:
@@ -67,6 +67,13 @@ class MLXAvatarWorker(AvatarWorker):
                 except Exception:
                     log.exception("avatar worker (mlx): session loop crashed")
                 finally:
+                    # Phrases still queued will never be scheduled: fail them,
+                    # so their reply ends with an error instead of waiting.
+                    try:
+                        while True:
+                            _settle(self.tts_in_q.get_nowait()[2], exc=RuntimeError("avatar session ended"))
+                    except queue.Empty:
+                        pass
                     if self.out_q is not None:
                         try: self.out_q.put_nowait(None)
                         except queue.Full: pass
@@ -125,7 +132,7 @@ class MLXAvatarWorker(AvatarWorker):
         while True:
             epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, fut = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
             try:
@@ -138,9 +145,10 @@ class MLXAvatarWorker(AvatarWorker):
                 tt = time.perf_counter()
                 feats_np = np.array(self.pipe.audio_features(pcm_16k, n_frames, normalize=False)[0])
                 ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec")
-            except Exception:
+                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec", fut)
+            except Exception as e:
                 log.exception("[wav2vec] phrase processing failed")
+                _settle(fut, exc=e)
 
     def _emit(self, pixels: torch.Tensor, block_start_ts: float):
         self._emit_pixel_block(pixels.unsqueeze(0).float(), block_start_ts)

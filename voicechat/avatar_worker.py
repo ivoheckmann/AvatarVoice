@@ -17,6 +17,7 @@ phrase in reply_pipeline, not once per block.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import math
 import queue
@@ -28,6 +29,19 @@ import numpy as np
 import torch
 
 log = logging.getLogger("af-avatar")
+
+
+def _settle(fut, result=None, exc=None) -> None:
+    """Resolve a submit_tts() future; a future that is already done is left alone."""
+    if fut is None:
+        return
+    try:
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(result)
+    except concurrent.futures.InvalidStateError:
+        pass
 
 
 def _shaped_pink_noise(n_samples: int, sample_rate: int = 16000,
@@ -143,19 +157,26 @@ class AvatarWorker(threading.Thread):
             self.block_time_ewma = 0.3
             # Drain any stale tts items from a previous session
             try:
-                while True: self.tts_in_q.get_nowait()
+                while True: _settle(self.tts_in_q.get_nowait()[2])
             except queue.Empty:
                 pass
             self._session_end.clear()
             self._session_ready.set()
 
-    def submit_tts(self, phrase: str, pcm_16k: np.ndarray) -> None:
+    def submit_tts(self, phrase: str, pcm_16k: np.ndarray) -> concurrent.futures.Future:
         """Called from reply_pipeline (any thread). Worker thread will run
-        wav2vec on this PCM between blocks and write features+pcm to the rings."""
+        wav2vec on this PCM between blocks and write features+pcm to the rings.
+
+        The returned future resolves on the worker thread: the session-clock time
+        the phrase is scheduled to play at, None if a barge-in dropped it, or the
+        exception that kept it from being scheduled."""
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         try:
-            self.tts_in_q.put_nowait((phrase, pcm_16k))
+            self.tts_in_q.put_nowait((phrase, pcm_16k, fut))
         except queue.Full:
             log.warning("tts_in_q full, dropping phrase")
+            _settle(fut, exc=RuntimeError("tts_in_q full"))
+        return fut
 
     def barge_in(self, cut_ts: float) -> None:
         """Stop the avatar talking now (called on the user's start-of-speech).
@@ -170,7 +191,7 @@ class AvatarWorker(threading.Thread):
             dropped = 0
             while True:
                 try:
-                    self.tts_in_q.get_nowait()
+                    _settle(self.tts_in_q.get_nowait()[2])
                     dropped += 1
                 except queue.Empty:
                     break
@@ -194,18 +215,20 @@ class AvatarWorker(threading.Thread):
             self.af_ring.release_before(t)
 
     def _schedule_phrase(self, epoch: int, phrase: str, feats_np: np.ndarray,
-                         pcm_16k: np.ndarray, w2v_ms: float, tag: str) -> None:
+                         pcm_16k: np.ndarray, w2v_ms: float, tag: str, fut=None) -> None:
         """Write a wav2vec'd phrase into the rings at the start of the next block the
         worker will generate (anything between playhead and gen_horizon was drawn
         without it). Skipped if a barge-in happened since its wav2vec started."""
         with self._sched_lock:
             if epoch != self._tts_epoch:
                 log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
+                _settle(fut)
                 return
             horizon = getattr(self, "gen_horizon", self.playhead())
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
             self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+        _settle(fut, target_ts)
         log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
                  f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
 
@@ -516,7 +539,7 @@ class AvatarWorker(threading.Thread):
         while not self._shutdown.is_set():
             epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get(timeout=0.1)
+                phrase, pcm_16k, fut = self.tts_in_q.get(timeout=0.1)
             except queue.Empty:
                 continue
             try:
@@ -538,9 +561,10 @@ class AvatarWorker(threading.Thread):
                 # main worker's default stream.
                 feats_np = feats[0].float().cpu().numpy()
                 ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread")
-            except Exception:
+                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread", fut)
+            except Exception as e:
                 log.exception("[wav2vec-thread] phrase processing failed")
+                _settle(fut, exc=e)
 
     def _drain_tts_queue(self):
         """Legacy in-thread wav2vec drain. No longer called — the dedicated
@@ -549,7 +573,7 @@ class AvatarWorker(threading.Thread):
         af = self.af
         while True:
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, _fut = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
             # Round UP to next whole video frame and zero-pad, instead of
