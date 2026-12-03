@@ -94,7 +94,7 @@ class VLLMClient:
         text = "".join(full).strip()
         dt = time.perf_counter() - t0
         log.info(f"llm: TTFT={first_t*1000 if first_t else -1:.0f}ms total={dt*1000:.0f}ms "
-                 f"chars={len(text)}  reply={text[:120]!r}")
+                 f"chars={len(text)}")
         # Record in history
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": text})

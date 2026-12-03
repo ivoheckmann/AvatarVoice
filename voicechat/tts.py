@@ -116,7 +116,7 @@ class PhononTTS:
                 asyncio.run_coroutine_threadsafe(q.put(None), loop).result()
                 total_dt = time.perf_counter() - t0
                 audio_dur = total_samples / self.sample_rate
-                log.info(f"tts: text={text[:80]!r}  TTFA={first_t*1000 if first_t else -1:.0f}ms  "
+                log.info(f"tts: chars={len(text)}  TTFA={first_t*1000 if first_t else -1:.0f}ms  "
                          f"produced {audio_dur:.2f}s audio in {total_dt*1000:.0f}ms (RTF={total_dt/max(audio_dur,1e-6):.2f})")
             except Exception as e:
                 log.exception("tts producer crashed")

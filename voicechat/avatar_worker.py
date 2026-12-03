@@ -224,7 +224,7 @@ class AvatarWorker(threading.Thread):
         without it). Skipped if a barge-in happened since its wav2vec started."""
         with self._sched_lock:
             if epoch != self._tts_epoch:
-                log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
+                log.info(f"[{tag}] phrase chars={len(phrase)} dropped (barge-in)")
                 _settle(fut)
                 return
             horizon = getattr(self, "gen_horizon", self.playhead())
@@ -232,7 +232,7 @@ class AvatarWorker(threading.Thread):
             self.af_ring.write(feats_np, start_ts=target_ts)
             self.pcm_ring.write(pcm_16k, start_ts=target_ts)
         _settle(fut, target_ts)
-        log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
+        log.info(f"[{tag}] phrase chars={len(phrase)} audio={pcm_16k.size/16000:.2f}s "
                  f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
 
     def end_session(self):
@@ -618,7 +618,7 @@ class AvatarWorker(threading.Thread):
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
             self.pcm_ring.write(pcm_16k, start_ts=target_ts)
-            log.info(f"[worker-wav2vec] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
+            log.info(f"[worker-wav2vec] phrase chars={len(phrase)} audio={pcm_16k.size/16000:.2f}s "
                      f"w2v={ms:.0f}ms scheduled@{target_ts:.2f}")
 
     # Reanchor crossfade length in frames (1 s @ 25 fps).
