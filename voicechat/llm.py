@@ -18,12 +18,19 @@ from typing import AsyncIterator, List
 
 import httpx
 
+from voicechat.lang import get_lang
+
 log = logging.getLogger("af-llm")
 
 
 # Short phrase boundaries we flush on, to minimize time-to-first-audio.
 # Any of these inside the token stream commits the accumulated buffer.
 _PHRASE_BOUNDARY = re.compile(r"(?<=[\.\!\?,:;])\s+|(?<=\n)")
+# German: not after a digit with a period ("am 3. Dezember") and not inside a
+# two-letter abbreviation ("z. B.", "d. h."). The price: a sentence ending in a
+# digit is spoken together with the next one.
+_PHRASE_BOUNDARY_DE = re.compile(
+    r"(?<=[\.\!\?,:;])(?<!\d\.)(?<!(?<![\w'’])[a-zäöü]\.)(?<![a-zäöü]\. [A-ZÄÖÜ]\.)\s+|(?<=\n)")
 
 
 class LLMError(RuntimeError):
@@ -133,7 +140,7 @@ class VLLMClient:
             self.history = self.history[-self.max_history * 2:]
 
     @staticmethod
-    def phrase_batcher() -> callable:
+    def phrase_batcher(lang: str | None = None) -> callable:
         """Return a helper fn that accumulates streamed fragments and yields
         complete phrases (ending in punctuation) suitable for TTS synthesis.
 
@@ -145,13 +152,14 @@ class VLLMClient:
             for phrase in batch.flush():
                 await tts.enqueue(phrase)
         """
+        boundary = _PHRASE_BOUNDARY_DE if (lang or get_lang()) == "de" else _PHRASE_BOUNDARY
         buf = [""]
         class B:
             def __call__(self, frag: str):
                 buf[0] += frag
                 out = []
                 while True:
-                    m = _PHRASE_BOUNDARY.search(buf[0])
+                    m = boundary.search(buf[0])
                     if not m:
                         break
                     end = m.end()

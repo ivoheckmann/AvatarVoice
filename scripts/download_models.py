@@ -23,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from voicechat.lang import get_lang
 from voicechat.llm_profiles import load_env_file, load_profile
 PRETRAINED = ROOT / "avatarforcing" / "pretrained_dir"
 MAC = sys.platform == "darwin" and platform.machine() == "arm64"
@@ -33,6 +34,10 @@ GDRIVE = {   # avatarforcing/download_weights.sh
 # Unmodified mirror of the authors' flow_transformer.pth (CC BY-NC 4.0; source and attribution on the model card)
 FLOW_MIRROR = ("johnrobinsn/avatarforcing-flow-transformer", "b6e0ca9b03770c6fe12fcbd58569841219bc0ac3")
 PARAKEET = ("johnrobinsn/parakeet-tdt-0.6b-v2-mlx-q8", "aad991e02731e67298700cf1f2b86ddaa45dd18c")
+# AF_LANG=de: multilingual speech-to-text and the German voice model (CC BY-NC 4.0, gated)
+PARAKEET_DE = ("mlx-community/parakeet-tdt-0.6b-v3", "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15")
+PHONON_DE = ("gradium/phonon-40m-de", "79cfc7b47fcfc0b666657b981eb366415023a862")
+PARAKEET_FILES = ["config.json", "model.safetensors"]    # what voicechat/stt.py loads
 PARAKEET_ONNX = ("nemo-parakeet-tdt-0.6b-v2", "istupakov/parakeet-tdt-0.6b-v2-onnx")   # onnx-asr id, HF repo
 
 BOLD, DIM, GREEN, YELLOW, RED, RESET = (("\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m", "\033[0m")
@@ -118,6 +123,7 @@ def gdrive_fetch(name: str):
 
 def items() -> list[Item]:
     PRETRAINED.mkdir(parents=True, exist_ok=True)
+    german = get_lang() == "de"      # read here: .env is loaded after the import
     w2v = PRETRAINED / "wav2vec2-base-960h"
     out = [
         Item("AvatarForcing motion autoencoder (181 MB, Google Drive)",
@@ -139,7 +145,10 @@ def items() -> list[Item]:
                  lambda: subprocess.run([sys.executable, str(ROOT / "mlx_port" / "convert_weights.py"),
                                          "--src", str(PRETRAINED / "flow_transformer.pth"),
                                          "--dst", str(mlx)], check=True)),
-            Item("Parakeet speech-to-text, MLX 8-bit (0.7 GB)",
+            Item("Parakeet v3 speech-to-text, MLX, multilingual (2.5 GB)",
+                 lambda: hf_present(*PARAKEET_DE, PARAKEET_FILES),
+                 lambda: hf_fetch(*PARAKEET_DE, PARAKEET_FILES)) if german else
+            Item("Parakeet v2 speech-to-text, MLX 8-bit (0.7 GB)",
                  lambda: hf_present(*PARAKEET), lambda: hf_fetch(*PARAKEET)),
         ]
     else:
@@ -151,6 +160,10 @@ def items() -> list[Item]:
     llm = load_profile()
     if llm.local:       # a remote profile needs no model on this machine
         out.append(Item(f"LLM {llm.model}", lambda: hf_present(llm.model), lambda: hf_fetch(llm.model)))
+    if german:      # required: without access to the gated model the server cannot start
+        out.append(Item(f"access to the German voice model {PHONON_DE[0]}",
+                        lambda: hf_present(*PHONON_DE, ["config.json"]), _phonon_de,
+                        note="(gated: accept the terms on its Hugging Face page, then set HF_TOKEN in .env)"))
     out += [
         Item("Phonon text-to-speech voices", lambda: False, _phonon,
              note="(checks the voice cache; quick if already fetched)", optional=True),
@@ -170,10 +183,23 @@ def _parakeet_onnx():
     onnx_asr.load_model(PARAKEET_ONNX[0], providers=["CPUExecutionProvider"])
 
 
+def _phonon_de():
+    from huggingface_hub.errors import GatedRepoError
+    try:
+        hf_fetch(*PHONON_DE, ["config.json"])     # ptts fetches the weights it uses itself
+    except GatedRepoError:
+        raise RuntimeError(f"no access to {PHONON_DE[0]}: accept the terms on "
+                           f"https://huggingface.co/{PHONON_DE[0]} and set HF_TOKEN in .env "
+                           f"to a token of that account") from None
+
+
 def _phonon():
+    """Loads the model of the configured language and fetches its default voices."""
     import ptts
-    tts = ptts.TTS(lang="en")
-    for voice in ("Harper", "Miles"):
+    from voicechat.tts import PhononTTS
+    lang = get_lang()
+    tts = ptts.TTS(PhononTTS.LANGS[lang]["model"], lang=lang)
+    for voice in {"en": ("Harper", "Miles"), "de": ("Nele",)}[lang]:
         for _ in tts.stream("Hello.", voice=voice):
             pass
 

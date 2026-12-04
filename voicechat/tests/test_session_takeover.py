@@ -94,6 +94,7 @@ def load_server():
     server.OFFER_LOCK = asyncio.Lock()
     server.SESSIONS.clear(); server.PCS.clear()
     server.AVATAR_LOCKED = False
+    server.PERSONA = None
     server.CURRENT_AVATAR = dict(server.AVATAR_CATALOG[0])
     server.AVATAR_TENSORS = {a["id"]: a["id"] + "-tensor" for a in server.AVATAR_CATALOG}
     return server
@@ -280,6 +281,7 @@ def start_locked(server, env):
     """What main() does around init_singletons."""
     with mock.patch.dict(os.environ):
         os.environ.pop("AF_AVATAR", None); os.environ.pop("AF_TTS_VOICE", None)
+        os.environ.pop("AF_LANG", None)
         os.environ.update(env)
         locked = server._locked_avatar()
         if locked is not None:
@@ -312,6 +314,20 @@ def test_empty_af_tts_voice_counts_as_not_set():
     server = load_server()
     start_locked(server, {"AF_AVATAR": "ken", "AF_TTS_VOICE": ""})
     assert server.TTS.voice == "Miles"
+
+
+def test_persona_and_german_voice_survive_avatar_changes():
+    async def run():
+        server = load_server()
+        server.PERSONA = "Du bist Nancy."
+        server.TTS.voice = "Nele"
+        with mock.patch.dict(os.environ, {"AF_LANG": "de"}):
+            resp = await server.set_avatar(FakeRequest({"id": "ken", "name": "Bob"}))
+            assert body(resp)["current"]["id"] == "ken"
+            assert snapshot(server)[:4] == ("ken-tensor", "Nele", "Du bist Nancy.", 1)
+            start_locked(server, {"AF_AVATAR": "vicky", "AF_LANG": "de"})
+            assert snapshot(server)[:4] == ("vicky-tensor", "Nele", "Du bist Nancy.", 2)
+    asyncio.run(run())
 
 
 def test_unknown_af_avatar_stops_the_start():

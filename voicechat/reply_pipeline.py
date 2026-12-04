@@ -27,7 +27,7 @@ log = logging.getLogger("af-reply")
 
 
 import re as _re
-_SPEAKABLE = _re.compile(r"[A-Za-z0-9]")
+_SPEAKABLE = _re.compile(r"[^\W_]")   # any letter or digit, not only ASCII ("Ö!")
 # Strip emoji + pictographic symbols before TTS. Phonon ignores them, but
 # other TTS engines sometimes vocalize the emoji name ("sparkle emoji"),
 # which is never what you want in a voice chat. Coverage: Misc Symbols

@@ -58,6 +58,7 @@ from voicechat.vad import VADWorker, TurnDetectorConfig
 from voicechat.stt import WhisperSTT, ParakeetSTT
 from voicechat.llm import VLLMClient
 from voicechat.llm_profiles import load_profile
+from voicechat.lang import get_lang, load_persona
 from voicechat.tts import PhononTTS, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline, ReplyError
 from voicechat.turn_state import TurnState
@@ -132,7 +133,10 @@ def _llm_client() -> VLLMClient:
     profile = load_profile()
     log.info(f"creating LLM client: profile={profile.name} model={profile.model} "
              f"key={'set' if profile.api_key else 'none'}")
-    return VLLMClient.from_profile(profile)
+    llm = VLLMClient.from_profile(profile)
+    if PERSONA:
+        llm.system_prompt = PERSONA
+    return llm
 
 
 def init_singletons_mlx(avatar_ref_path: str = None):
@@ -926,6 +930,9 @@ AVATAR_CATALOG = [
 CURRENT_AVATAR = {"id": "rumi", "file": "rumi.jpg", "name": "Rumi", "gender": "female"}
 # AF_AVATAR=<id> selects the avatar at startup and turns /set-avatar into a no-op.
 AVATAR_LOCKED = False
+# System prompt from the persona file (voicechat/lang.py), set in main(). None: the
+# English prompt built from the avatar's name and gender.
+PERSONA: str | None = None
 # id → preprocessed [1,3,512,512] tensor, built once at startup so /set-avatar
 # is a hashmap lookup instead of a 2-second face-detect+crop.
 AVATAR_TENSORS: dict[str, torch.Tensor] = {}
@@ -1027,11 +1034,12 @@ def _apply_avatar(entry: dict, display_name: str, set_voice: bool = True):
     # consistent if the user asks.
     gender = entry.get("gender", "female")
     article = "an" if gender[0].lower() in "aeiou" else "a"
-    LLM.system_prompt = (f"You are {display_name}, {article} {gender} voice-chat "
-                        f"assistant. Reply briefly and conversationally.")
+    LLM.system_prompt = PERSONA or (f"You are {display_name}, {article} {gender} voice-chat "
+                                    f"assistant. Reply briefly and conversationally.")
     LLM.reset()   # fresh conversation with the new persona
-    # Match TTS voice to gender so the avatar sounds plausible.
-    if TTS is not None and set_voice:
+    # Match TTS voice to gender so the avatar sounds plausible (the two default
+    # voices are English ones).
+    if TTS is not None and set_voice and get_lang() == "en":
         voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
                  else PhononTTS.DEFAULT_VOICE_FEMALE)
         TTS.set_voice(voice)
@@ -1212,6 +1220,7 @@ async def on_shutdown(app):
 
 
 def main():
+    global PERSONA
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=int(os.environ.get("AF_PORT", 8082)))
     ap.add_argument("--host", default="0.0.0.0")
@@ -1229,6 +1238,9 @@ def main():
         single_gpu = not args.dual_gpu
 
     locked = _locked_avatar()   # fails on an unknown id before the models load
+    if get_lang() != "en" and BACKEND != "mlx":
+        raise SystemExit(f"AF_LANG={get_lang()} needs the MLX backend (Apple Silicon)")
+    PERSONA = load_persona()
 
     # Eager singleton load so first browser doesn't eat warmup
     init_singletons(single_gpu=single_gpu)
