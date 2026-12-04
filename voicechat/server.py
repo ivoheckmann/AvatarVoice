@@ -67,6 +67,8 @@ from voicechat.avatar_worker import AvatarWorker
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
 # MLX flow transformer + torch-MPS decoder, Parakeet STT, mlx_lm.server LLM).
 BACKEND = os.environ.get("AF_BACKEND", "mlx" if sys.platform == "darwin" else "torch")
+# AF_MEASURE=1: log the video lag once a second (and every video block, see avatar_worker_mlx).
+MEASURE = os.environ.get("AF_MEASURE") == "1"
 
 # Log to logs/server.log, truncated fresh on every server start. We set up
 # the FileHandler explicitly (no basicConfig StreamHandler) so that launchers
@@ -557,6 +559,8 @@ class AvatarVideoTrack(VideoStreamTrack):
             lag = now - (picked_ts or now)
             try: self.session.chat_ch and self.session.chat_ch.send(json.dumps({"type":"lag","value":lag}))
             except Exception: pass
+            if MEASURE:
+                log.info(f"[{self.session.id}] lag={lag:.3f}s")
         frame = av.VideoFrame.from_ndarray(picked_frame, format="rgb24")
         frame.pts = pts; frame.time_base = time_base
         return frame

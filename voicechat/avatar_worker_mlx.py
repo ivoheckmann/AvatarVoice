@@ -35,6 +35,8 @@ if str(_MLX_PORT) not in sys.path:
     sys.path.insert(0, str(_MLX_PORT))
 
 log = logging.getLogger("af-avatar")
+# AF_MEASURE=1: log every video block instead of every tenth.
+MEASURE = os.environ.get("AF_MEASURE") == "1"
 
 
 class MLXAvatarWorker(AvatarWorker):
@@ -243,7 +245,7 @@ class MLXAvatarWorker(AvatarWorker):
             if lead > 0.0:
                 time.sleep(min(lead, 0.4))
 
-            if (gen_t // block) % 10 == 0:
+            if MEASURE or (gen_t // block) % 10 == 0:
                 dt = (time.perf_counter() - t_loop0) * 1000
                 log.info(f"avatar worker (mlx): block @ gen_t={gen_t} wall={dt:.0f}ms "
                          f"compute={compute_time*1000:.0f}ms q={self.out_q.qsize()} "

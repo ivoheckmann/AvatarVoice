@@ -243,6 +243,7 @@ uv run python voicechat/server.py --port 8082
 | `AF_COMPILE_MODE` | `reduce-overhead` | torch | torch.compile mode for the flow transformer. Set `default` to drop CUDA graphs. |
 | `AF_MAE_COMPILE_MODE` | `default` | torch | torch.compile mode for the MAE decoder. Set `reduce-overhead` for +~5% speed at the cost of ~6 GB persistent VRAM. |
 | `AF_SINGLE_GPU` | (unset) | torch | `1` forces single-GPU; `0` forces dual-GPU. Overrides CLI flag if set. |
+| `AF_MEASURE` | (unset) | mlx | `1`: log every video block (`compute=`) instead of every tenth, and the video lag (`lag=`) once a second. For measurements; about 3.5 log lines per second. |
 | `AF_MLX_FLOW_DTYPE` | `float32` | mlx | Flow-transformer precision; `bfloat16` is ~25 ms/block faster but drifts further from the fp32 reference. |
 
 ### Health / debug endpoints
