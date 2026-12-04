@@ -23,7 +23,8 @@ call after any empty_cache() (NeMo issue #16325, open PR #16330). The
 onnx-asr + onnxruntime-gpu path sidesteps that entirely.
 
 On Apple Silicon (AF_BACKEND=mlx) the server uses `ParakeetMLXSTT` instead: the same
-Parakeet-TDT-0.6b-v2 weights on MLX via parakeet-mlx (8-bit encoder), as in macvoice.
+Parakeet-TDT-0.6b-v2 weights on MLX via parakeet-mlx (8-bit encoder), as in macvoice;
+with AF_LANG=de the multilingual Parakeet-TDT-0.6b-v3.
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ import time
 from pathlib import Path
 
 import numpy as np
+
+from voicechat.lang import get_lang
 
 _ROOT = Path(__file__).resolve().parent.parent
 _venv = _ROOT / ".venv/lib/python3.11/site-packages"
@@ -161,22 +164,31 @@ class ParakeetMLXSTT:
     ~45-100 ms for 2-7 s utterances on an M5 (vs ~350-450 ms for Whisper
     large-v3-turbo on MLX), ~1.1 GB. English only (`language` is ignored).
 
+    AF_LANG=de loads the multilingual Parakeet TDT 0.6B v3 instead (bf16, encoder
+    not quantized). It detects the language itself; nothing forces German.
+
     MLX streams are thread-local, so the model is loaded and run on one
     dedicated executor thread. Used by the Apple Silicon backend (AF_BACKEND=mlx).
     """
     REPO = "johnrobinsn/parakeet-tdt-0.6b-v2-mlx-q8"
     REVISION = "aad991e02731e67298700cf1f2b86ddaa45dd18c"
+    # lang -> (repo, revision, encoder bits; None: weights are not quantized)
+    MODELS = {
+        "en": (REPO, REVISION, 8),
+        "de": ("mlx-community/parakeet-tdt-0.6b-v3", "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15", None),
+    }
 
-    def __init__(self, repo: str = REPO, revision: str | None = REVISION):
+    def __init__(self, lang: str | None = None):
+        repo, revision, bits = self.MODELS[lang or get_lang()]
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="af-stt")
         log.info(f"loading Parakeet ({repo})")
         t0 = time.perf_counter()
-        self._model = self._executor.submit(self._load, repo, revision).result()
+        self._model = self._executor.submit(self._load, repo, revision, bits).result()
         log.info(f"loaded in {time.perf_counter()-t0:.2f}s")
 
     @staticmethod
-    def _load(repo: str, revision: str | None):
+    def _load(repo: str, revision: str | None, bits: int | None):
         import json
         import mlx.core as mx
         import mlx.nn as nn
@@ -188,8 +200,11 @@ class ParakeetMLXSTT:
             model = from_config(json.load(f))
         # Quantize the freshly built encoder first so it has the saved
         # weights' shapes; its random init is lazy and never computed.
-        nn.quantize(model.encoder, group_size=64, bits=8)
+        if bits:
+            nn.quantize(model.encoder, group_size=64, bits=bits)
         model.load_weights(weights)
+        if not bits:
+            model.set_dtype(mx.bfloat16)     # as parakeet_mlx.from_pretrained does
         mx.eval(model.parameters())
         # Warm-up: the first transcription builds the Metal kernels and takes ~1.2 s
         # (vs ~0.1 s after), which would delay the first reply of every session.
