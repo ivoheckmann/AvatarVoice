@@ -201,7 +201,7 @@ macOS + Apple Silicon:
     --port 8000 --prompt-cache-size 1
 ```
 
-Any OpenAI-compatible server works; point AvatarVoice at it with `AF_LLM_MODEL` / `AF_LLM_BASE_URL`.
+Any OpenAI-compatible server works: add a profile to `config/llm.toml` and pick it with `AF_LLM_PROFILE`. Keys for remote profiles go into `.env` (see `.env.example`); `avatarvoice run` loads it, a direct `python voicechat/server.py` does not.
 </details>
 
 <details><summary><b>AvatarVoice server</b></summary>
@@ -234,13 +234,12 @@ uv run python voicechat/server.py --port 8082
 |---|---|---|---|
 | `AF_BACKEND` | `mlx` on macOS, else `torch` | both | Inference backend. |
 | `AF_PORT` | `8082` | both | Server port. |
-| `AF_LLM_MODEL` | `cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit` / `mlx-community/Qwen3-4B-Instruct-2507-4bit` | both | LLM model name sent to the OpenAI-compatible server. |
+| `AF_LLM_PROFILE` | `local` | both | LLM profile from `config/llm.toml` (`local`, `openrouter`, `anthropic`): endpoint, model, key variable. `avatarvoice run` starts a model server only for profiles with `local = true`. On Linux, set the `local` profile's model to `cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit`. |
 | `AF_STT` | `parakeet` | torch | STT backend on Linux. `parakeet` = Parakeet-TDT-0.6b-v2 via onnx-asr (onnxruntime-gpu); `whisper` = faster-whisper distil-large-v3. (macOS always uses Parakeet on MLX.) |
 | `AF_AOTI` | `1` | torch | **Experimental.** `1` = load prebuilt AOTInductor artifacts from `compiled_models/` when present (see `scripts/compile_aot.py` and `scripts/compile_mae_aot.py`). Startup drops from ~82 s to ~42 s, but current builds produce visibly degraded avatar frames — set `AF_AOTI=0` if you built a `.pt2` and see rendering issues. Default behavior (no `.pt2` in `compiled_models/`) is unaffected. |
 | `AF_COMPILE_MODE` | `reduce-overhead` | torch | torch.compile mode for the flow transformer. Set `default` to drop CUDA graphs. |
 | `AF_MAE_COMPILE_MODE` | `default` | torch | torch.compile mode for the MAE decoder. Set `reduce-overhead` for +~5% speed at the cost of ~6 GB persistent VRAM. |
 | `AF_SINGLE_GPU` | (unset) | torch | `1` forces single-GPU; `0` forces dual-GPU. Overrides CLI flag if set. |
-| `AF_LLM_BASE_URL` | `http://localhost:8000/v1` | both | OpenAI-compatible LLM endpoint. |
 | `AF_MLX_FLOW_DTYPE` | `float32` | mlx | Flow-transformer precision; `bfloat16` is ~25 ms/block faster but drifts further from the fp32 reference. |
 
 ### Health / debug endpoints

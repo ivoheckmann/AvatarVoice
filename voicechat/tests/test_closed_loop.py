@@ -197,8 +197,8 @@ async def main():
     stt_dev = "cuda:0" if _torch.cuda.device_count() >= 2 else "cuda"
     stt = WhisperSTT(device=stt_dev)
     tts = PhononTTS()
-    llm = VLLMClient(model=os.environ.get(
-        "AF_LLM_MODEL", "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"))
+    from voicechat.llm_profiles import load_profile
+    llm = VLLMClient.from_profile(load_profile())
 
     # 2. Preprocess avatar ref
     log.info("preprocessing avatar ref")

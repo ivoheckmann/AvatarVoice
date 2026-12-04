@@ -21,6 +21,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from voicechat.llm_profiles import load_env_file, load_profile
 PRETRAINED = ROOT / "avatarforcing" / "pretrained_dir"
 MAC = sys.platform == "darwin" and platform.machine() == "arm64"
 
@@ -29,8 +32,6 @@ GDRIVE = {   # avatarforcing/download_weights.sh
 }
 # Unmodified mirror of the authors' flow_transformer.pth (CC BY-NC 4.0; source and attribution on the model card)
 FLOW_MIRROR = ("johnrobinsn/avatarforcing-flow-transformer", "b6e0ca9b03770c6fe12fcbd58569841219bc0ac3")
-LLM_MAC = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
-LLM_CUDA = "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"
 PARAKEET = ("johnrobinsn/parakeet-tdt-0.6b-v2-mlx-q8", "aad991e02731e67298700cf1f2b86ddaa45dd18c")
 PARAKEET_ONNX = ("nemo-parakeet-tdt-0.6b-v2", "istupakov/parakeet-tdt-0.6b-v2-onnx")   # onnx-asr id, HF repo
 
@@ -140,17 +141,16 @@ def items() -> list[Item]:
                                          "--dst", str(mlx)], check=True)),
             Item("Parakeet speech-to-text, MLX 8-bit (0.7 GB)",
                  lambda: hf_present(*PARAKEET), lambda: hf_fetch(*PARAKEET)),
-            Item(f"LLM {LLM_MAC} (2.3 GB)",
-                 lambda: hf_present(LLM_MAC), lambda: hf_fetch(LLM_MAC)),
         ]
     else:
         out += [
             Item("Parakeet speech-to-text, ONNX (onnx-asr)",
                  lambda: hf_present(PARAKEET_ONNX[1]), _parakeet_onnx,
                  note="(AF_STT=whisper downloads faster-whisper's model on first use instead)"),
-            Item(f"LLM {LLM_CUDA} (2.7 GB)",
-                 lambda: hf_present(LLM_CUDA), lambda: hf_fetch(LLM_CUDA)),
         ]
+    llm = load_profile()
+    if llm.local:       # a remote profile needs no model on this machine
+        out.append(Item(f"LLM {llm.model}", lambda: hf_present(llm.model), lambda: hf_fetch(llm.model)))
     out += [
         Item("Phonon text-to-speech voices", lambda: False, _phonon,
              note="(checks the voice cache; quick if already fetched)", optional=True),
@@ -227,4 +227,5 @@ def main():
 
 if __name__ == "__main__":
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    load_env_file(ROOT / ".env")
     main()
