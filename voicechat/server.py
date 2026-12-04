@@ -57,6 +57,7 @@ from voicechat.face_crop import FaceCropper
 from voicechat.vad import VADWorker, TurnDetectorConfig
 from voicechat.stt import WhisperSTT, ParakeetSTT
 from voicechat.llm import VLLMClient
+from voicechat.llm_profiles import load_profile
 from voicechat.tts import PhononTTS, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline, ReplyError
 from voicechat.turn_state import TurnState
@@ -127,6 +128,13 @@ def _preprocess_avatar(path) -> torch.Tensor:
     return sample["avatar_ref"]
 
 
+def _llm_client() -> VLLMClient:
+    profile = load_profile()
+    log.info(f"creating LLM client: profile={profile.name} model={profile.model} "
+             f"key={'set' if profile.api_key else 'none'}")
+    return VLLMClient.from_profile(profile)
+
+
 def init_singletons_mlx(avatar_ref_path: str = None):
     """Apple-Silicon singletons: MLX avatar worker, Parakeet STT, Phonon TTS,
     and an OpenAI-compatible LLM client (mlx_lm.server by default)."""
@@ -153,9 +161,7 @@ def init_singletons_mlx(avatar_ref_path: str = None):
     STT = ParakeetMLXSTT()
     log.info("loading Phonon TTS")
     TTS = PhononTTS()
-    log.info("creating LLM client")
-    LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "mlx-community/Qwen3-4B-Instruct-2507-4bit"),
-                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
+    LLM = _llm_client()
     LLM.warmup()
 
     ref_path = avatar_ref_path or str(ROOT / "data/rumi.jpg")
@@ -253,9 +259,7 @@ def init_singletons(avatar_ref_path: str = None, single_gpu: bool = False):
     log.info("loading Phonon TTS")
     TTS = PhononTTS()
 
-    log.info("creating vLLM client")
-    LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"),
-                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
+    LLM = _llm_client()
     LLM.warmup()
 
     # Preprocess the avatar reference portrait once
@@ -706,13 +710,14 @@ def _cut_reply(session: Session):
         AVATAR_WORKER.barge_in(max(0.0, cursor))
 
 
-def _reply_error(task: asyncio.Task) -> str | None:
-    """Data-channel error code for a finished reply task (None: fine or cancelled)."""
+def _reply_error(task: asyncio.Task) -> tuple[str | None, str | None]:
+    """Data-channel error (code, text) for a finished reply task; the code is None
+    if it went fine or was cancelled, the text is None for the code's standard one."""
     if task.cancelled() or task.exception() is None:
-        return None
+        return None, None
     e = task.exception()
     log.error("reply failed", exc_info=e)
-    return e.code if isinstance(e, ReplyError) else "llm"
+    return (e.code, e.text) if isinstance(e, ReplyError) else ("llm", None)
 
 
 async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_ts: float,
@@ -759,7 +764,7 @@ async def handle_turn(session: Session, audio: np.ndarray, start_ts: float, end_
     ))
     # A done-callback also runs when the task is cancelled before its first step.
     session.reply_task.add_done_callback(
-        lambda task: session.turn.turn_finished(_reply_error(task)))
+        lambda task: session.turn.turn_finished(*_reply_error(task)))
 
 
 # ---------- Push-to-talk ----------

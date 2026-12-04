@@ -18,10 +18,11 @@ import time
 import urllib.request
 from pathlib import Path
 
+from voicechat.llm_profiles import LLMProfile, load_env_file, load_profile
+
 ROOT = Path(__file__).resolve().parent.parent
 RUN = ROOT / ".run"                                   # pid files + llm log
 MAC = sys.platform == "darwin" and platform.machine() == "arm64"
-LLM_MODEL = "mlx-community/Qwen3-4B-Instruct-2507-4bit" if MAC else "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"
 
 TTY = sys.stdout.isatty()
 BOLD, DIM, GREEN, YELLOW, RED, CYAN, RESET = (("\033[1m", "\033[2m", "\033[32m", "\033[33m", "\033[31m",
@@ -130,12 +131,11 @@ def terminate(proc_or_pid, name, timeout=15):
     (RUN / f"{name}.pid").unlink(missing_ok=True)
 
 
-def start(name, cmd, log: Path, env=None):
+def start(name, cmd, log: Path):
     RUN.mkdir(exist_ok=True)
     log.parent.mkdir(exist_ok=True)
     f = open(log, "w")
-    p = subprocess.Popen(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
-                         start_new_session=True)
+    p = subprocess.Popen(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
     (RUN / f"{name}.pid").write_text(str(p.pid))
     return p
 
@@ -161,6 +161,24 @@ def wait_ready(proc, url, label, log: Path, timeout, hint=""):
     return True
 
 
+def llm_profile() -> LLMProfile:
+    try:
+        return load_profile()
+    except (ValueError, OSError) as e:
+        fail(str(e))
+
+
+def llm_server_cmd(profile: LLMProfile, gpu_fraction=0.15) -> list[str] | None:
+    """Command for the profile's own model server; None for a remote profile."""
+    if not profile.local:
+        return None
+    if MAC:
+        return [str(ROOT / ".venv-llm" / "bin" / "mlx_lm.server"), "--model", profile.model,
+                "--port", str(profile.port), "--prompt-cache-size", "1"]
+    return [str(ROOT / ".venv-llm" / "bin" / "vllm"), "serve", profile.model, "--port", str(profile.port),
+            "--max-model-len", "4096", "--gpu-memory-utilization", str(gpu_fraction)]
+
+
 # ---------------- commands ----------------
 
 def cmd_download(args):
@@ -170,7 +188,8 @@ def cmd_download(args):
 
 
 def cmd_run(args):
-    llm_url = f"http://127.0.0.1:{args.llm_port}/v1/models"
+    profile = llm_profile()
+    llm_url = f"http://127.0.0.1:{profile.port}/v1/models"
     app_url = f"http://localhost:{args.port}"
     print(f"{BOLD}AvatarVoice{RESET} {DIM}({'macOS + Apple Silicon' if MAC else 'Linux + NVIDIA'}){RESET}")
 
@@ -199,25 +218,22 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, shutdown)
 
     llm_log = ROOT / "logs" / "llm.log"
-    if http_ok(llm_url):
-        ok(f"LLM server already running on port {args.llm_port} {DIM}(reusing it){RESET}")
+    cmd = llm_server_cmd(profile, args.llm_gpu_fraction)
+    if cmd is None:
+        ok(f"LLM: profile {profile.name} ({profile.model}) {DIM}— remote, the conversation text leaves this machine{RESET}")
+        if profile.api_key_env and not profile.api_key:
+            warn(f"{profile.api_key_env} is not set (see .env.example); replies will fail")
+    elif http_ok(llm_url):
+        ok(f"LLM server already running on port {profile.port} {DIM}(reusing it){RESET}")
     else:
-        if MAC:
-            cmd = [str(ROOT / ".venv-llm" / "bin" / "mlx_lm.server"), "--model", LLM_MODEL,
-                   "--port", str(args.llm_port), "--prompt-cache-size", "1"]
-        else:
-            cmd = [str(ROOT / ".venv-llm" / "bin" / "vllm"), "serve", LLM_MODEL, "--port", str(args.llm_port),
-                   "--max-model-len", "4096", "--gpu-memory-utilization", str(args.llm_gpu_fraction)]
         procs.append(("llm", start("llm", cmd, llm_log)))
-        if not wait_ready(procs[-1][1], llm_url, f"LLM ({LLM_MODEL})", llm_log, timeout=600,
+        if not wait_ready(procs[-1][1], llm_url, f"LLM ({profile.model})", llm_log, timeout=600,
                           hint="Check the log above; on Linux, vLLM needs ~13 GB of free GPU memory."):
             shutdown()
 
     srv_log = ROOT / "logs" / "server.log"
     procs.append(("server", start("server", [sys.executable, "-u", "voicechat/server.py", "--port", str(args.port)],
-                                  ROOT / "logs" / "server-stdout.log",
-                                  env={"AF_LLM_MODEL": LLM_MODEL,
-                                       "AF_LLM_BASE_URL": f"http://localhost:{args.llm_port}/v1"})))
+                                  ROOT / "logs" / "server-stdout.log")))
     first_run = not (ROOT / ".inductor_cache").exists()
     label = "Avatar + speech models (first start compiles kernels, ~1 min)" if first_run else "Avatar + speech models"
     if not wait_ready(procs[-1][1], f"{app_url}/avatars", label, srv_log, timeout=900):
@@ -248,7 +264,13 @@ def _open(url, args):
 
 
 def cmd_status(args):
-    for name, url in (("LLM", f"http://127.0.0.1:{args.llm_port}/v1/models"), ("AvatarVoice", f"http://localhost:{args.port}/avatars")):
+    profile = llm_profile()
+    checks = [("AvatarVoice", f"http://localhost:{args.port}/avatars")]
+    if profile.local:
+        checks.insert(0, ("LLM", f"http://127.0.0.1:{profile.port}/v1/models"))
+    else:
+        print(f"{DIM}·{RESET} {'LLM':<12s} profile {profile.name} ({profile.model}), remote")
+    for name, url in checks:
         print(f"{GREEN + '●' if http_ok(url) else RED + '○'}{RESET} {name:<12s} {url.rsplit('/', 2)[0] if name == 'LLM' else url.rsplit('/', 1)[0]}")
 
 
@@ -287,9 +309,9 @@ def cmd_uninstall(args):
 
 
 def main(argv=None):
+    load_env_file(ROOT / ".env")       # before the defaults below read the environment
     ap = argparse.ArgumentParser(prog="avatarvoice", description="Real-time voice chat with a lip-synced avatar")
     ap.add_argument("--port", type=int, default=int(os.environ.get("AF_PORT", 8082)))
-    ap.add_argument("--llm-port", type=int, default=8000)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="start the LLM + voice servers and open the browser")
     r.add_argument("--no-browser", action="store_true")

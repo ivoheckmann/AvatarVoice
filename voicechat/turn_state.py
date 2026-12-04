@@ -29,7 +29,7 @@ class TurnState:
         self._busy = 0                    # turns in STT / LLM / TTS
         self._audio_from: float | None = None   # start of the first scheduled phrase
         self._spoke = False               # the cursor has reached _audio_from
-        self._error: str | None = None    # held until the scheduled audio has played
+        self._error: tuple[str, str] | None = None   # (code, text), held until the scheduled audio has played
 
     def open(self) -> None:
         """Data channel opened: send the current state once."""
@@ -59,10 +59,11 @@ class TurnState:
             self._audio_from = start_ts
         self.update()
 
-    def turn_finished(self, error: str | None = None) -> None:
+    def turn_finished(self, error: str | None = None, text: str | None = None) -> None:
+        """error: data-channel error code; text: its message, if not the standard one."""
         self._busy -= 1
         if error and self._error is None:
-            self._error = error
+            self._error = (error, text or ERROR_TEXT[error])
         self.update()
 
     def update(self) -> None:
@@ -73,8 +74,8 @@ class TurnState:
             self._audio_from = None
             self._spoke = False
             if self._error:
-                code, self._error = self._error, None
-                self._send({"type": "error", "code": code, "text": ERROR_TEXT[code]})
+                (code, text), self._error = self._error, None
+                self._send({"type": "error", "code": code, "text": text})
                 self.value = None         # an error is always followed by idle
                 self._set("idle")
         if self._listening:

@@ -1,5 +1,6 @@
 """
-LLM client: streams tokens from a local vLLM server over SSE (OpenAI-compatible).
+LLM client: streams tokens from an OpenAI-compatible server over SSE (a local
+vLLM / mlx_lm.server or a remote provider; see config/llm.toml).
 
 Example:
     llm = VLLMClient(model="cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit")
@@ -25,17 +26,42 @@ log = logging.getLogger("af-llm")
 _PHRASE_BOUNDARY = re.compile(r"(?<=[\.\!\?,:;])\s+|(?<=\n)")
 
 
+class LLMError(RuntimeError):
+    """The server refused the request or failed mid-stream. `user_text` is a short
+    explanation for the app, where the status says what is wrong.
+
+    The server's error body stays out of the message (and so out of the logs):
+    a provider may echo the conversation in it, e.g. when moderation flags the input."""
+    USER_TEXT = {401: "Sprachmodell: Schlüssel fehlt oder ist ungültig",
+                 402: "Sprachmodell: Guthaben aufgebraucht",
+                 429: "Sprachmodell: Limit erreicht"}
+
+    def __init__(self, status, body_len: int = 0):
+        super().__init__(f"LLM HTTP {status} (error body: {body_len} chars)")
+        self.status = status
+        self.user_text = self.USER_TEXT.get(status)
+
+
 class VLLMClient:
     def __init__(self, model: str,
                  base_url: str = "http://localhost:8000/v1",
                  system_prompt: str = "You are a helpful, warm voice-chat assistant. Reply briefly and conversationally.",
-                 max_history: int = 8):
+                 max_history: int = 8,
+                 api_key: str | None = None,
+                 params: dict | None = None):
         self.model = model
         self.base_url = base_url
+        self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self.params = params or {}        # extra request fields, e.g. temperature
         self.system_prompt = system_prompt
         self.history: List[dict] = []
         self.max_history = max_history
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+
+    @classmethod
+    def from_profile(cls, profile) -> "VLLMClient":
+        """profile: voicechat.llm_profiles.LLMProfile"""
+        return cls(profile.model, profile.base_url, api_key=profile.api_key, params=profile.params)
 
     def warmup(self) -> None:
         """One tiny request at startup: the server's first request is ~0.5 s slower
@@ -43,7 +69,7 @@ class VLLMClient:
         Synchronous, so it doesn't bind the async client to a temporary event loop."""
         t0 = time.perf_counter()
         try:
-            httpx.post(f"{self.base_url}/chat/completions", timeout=60.0, json={
+            httpx.post(f"{self.base_url}/chat/completions", timeout=60.0, headers=self.headers, json={
                 "model": self.model, "max_tokens": 1, "messages": [
                     {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": "Hi"}]}).raise_for_status()
@@ -68,16 +94,16 @@ class VLLMClient:
             "stream": True,
             # Only a runaway guard (~10 min of speech); the system prompt keeps replies short.
             "max_tokens": 2000,
-            "temperature": 0.7,
-            "top_p": 0.95,
+            **self.params,
         }
         t0 = time.perf_counter()
         full = []
         first_t = None
-        async with self._client.stream("POST", f"{self.base_url}/chat/completions", json=payload) as r:
+        async with self._client.stream("POST", f"{self.base_url}/chat/completions", json=payload,
+                                       headers=self.headers) as r:
             if r.status_code != 200:
                 err = await r.aread()
-                raise RuntimeError(f"LLM HTTP {r.status_code}: {err[:200]}")
+                raise LLMError(r.status_code, len(err))
             async for line in r.aiter_lines():
                 if not line or not line.startswith("data:"):
                     continue
@@ -85,7 +111,11 @@ class VLLMClient:
                 if chunk == "[DONE]":
                     break
                 d = json.loads(chunk)
-                delta = d["choices"][0]["delta"].get("content", "")
+                if d.get("error"):        # providers report a failure mid-stream with HTTP 200
+                    raise LLMError(d["error"].get("code"), len(chunk))
+                if not d.get("choices"):  # e.g. a usage-only chunk
+                    continue
+                delta = d["choices"][0]["delta"].get("content") or ""
                 if delta:
                     if first_t is None:
                         first_t = time.perf_counter() - t0

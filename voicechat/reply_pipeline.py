@@ -50,10 +50,12 @@ LLM_FIRST_TEXT_TIMEOUT_S = 20.0
 
 class ReplyError(Exception):
     """A reply step failed. `code` is the data-channel error code: "llm" or "tts"
-    (feature extraction in the avatar worker counts as "tts")."""
-    def __init__(self, code: str):
+    (feature extraction in the avatar worker counts as "tts"); `text` replaces the
+    code's standard message for the app, if set."""
+    def __init__(self, code: str, text: str | None = None):
         super().__init__(code)
         self.code = code
+        self.text = text
 
 
 async def speak_phrase(
@@ -189,7 +191,7 @@ async def reply_pipeline(
                 except StopAsyncIteration:
                     break
                 except Exception as e:
-                    raise ReplyError("llm") from e
+                    raise ReplyError("llm", getattr(e, "user_text", None)) from e
                 got_text = True
                 for phrase in batcher(frag):
                     await _handle(phrase)

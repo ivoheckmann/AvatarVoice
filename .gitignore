@@ -12,3 +12,4 @@ logs/
 compiled_models/
 *.pt2
 .run/
+.env

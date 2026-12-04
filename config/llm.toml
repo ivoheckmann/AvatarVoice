@@ -1,0 +1,30 @@
+# LLM profiles: every profile is an OpenAI-compatible `chat/completions` endpoint.
+# AF_LLM_PROFILE picks one (default: local). Switching needs a server restart.
+#
+#   base_url     endpoint, without /chat/completions
+#   model        model name sent to the endpoint
+#   api_key_env  name of the environment variable holding the key ("" = no key);
+#                keys live in .env, never here
+#   local        true: `avatarvoice run` starts its own model server for it
+#   params       optional extra request fields (sampling settings)
+
+[profiles.local]
+base_url = "http://localhost:8000/v1"
+model = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
+api_key_env = ""
+local = true
+params = { temperature = 0.7, top_p = 0.95 }
+
+[profiles.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+model = "mistralai/mistral-small-3.2-24b-instruct"
+api_key_env = "OPENROUTER_API_KEY"
+local = false
+params = { temperature = 0.7, top_p = 0.95 }
+
+# No params: current Claude models answer 400 to temperature / top_p.
+[profiles.anthropic]
+base_url = "https://api.anthropic.com/v1"
+model = "claude-sonnet-5-5"
+api_key_env = "ANTHROPIC_API_KEY"
+local = false
